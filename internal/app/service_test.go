@@ -99,3 +99,94 @@ func TestChatEndpointPreservesStreamTrue(t *testing.T) {
 		t.Fatalf("unexpected body: %s", res.Body.String())
 	}
 }
+
+func TestDecisionsEndpointYesNo(t *testing.T) {
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/decisions" {
+			t.Fatalf("unexpected path: %q", r.URL.Path)
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request failed: %v", err)
+		}
+
+		if payload["ask"] != "Is a refund being requested?" {
+			t.Fatalf("ask not forwarded: %v", payload["ask"])
+		}
+		if payload["prompt"] != "I was charged twice for my subscription, please return the extra $20." {
+			t.Fatalf("prompt not forwarded: %v", payload["prompt"])
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"boolean":true,"certainty":97,"model":"llama3.2","provider":"ollama"}`))
+	}))
+	defer ollama.Close()
+
+	service := NewService(ollama.URL, "127.0.0.1:0")
+	req := httptest.NewRequest(http.MethodPost, "/api/decisions", strings.NewReader(`{"model":"llama3.2","prompt":"I was charged twice for my subscription, please return the extra $20.","ask":"Is a refund being requested?"}`))
+	res := httptest.NewRecorder()
+
+	service.Handler().ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("unexpected status: %d body=%s", res.Code, res.Body.String())
+	}
+	if got := strings.TrimSpace(res.Body.String()); got != `{"boolean":true,"certainty":97,"model":"llama3.2","provider":"ollama"}` {
+		t.Fatalf("unexpected body: %s", res.Body.String())
+	}
+}
+
+func TestDecisionsEndpointMultipleChoice(t *testing.T) {
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/decisions" {
+			t.Fatalf("unexpected path: %q", r.URL.Path)
+		}
+		var payload map[string]any
+		err := json.NewDecoder(r.Body).Decode(&payload)
+		if err != nil {
+			t.Fatalf("decode request failed: %v", err)
+		}
+
+		choices, ok := payload["choices"].(map[string]any)
+		if !ok {
+			t.Fatalf("choices missing or invalid: %v", payload["choices"])
+		}
+		if choices["technical"] != "Software bugs, crashes, and errors" {
+			t.Fatalf("choices not forwarded: %v", choices)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choice":"technical","certainty":91,"model":"llama3.2","provider":"ollama"}`))
+	}))
+	defer ollama.Close()
+
+	service := NewService(ollama.URL, "127.0.0.1:0")
+	req := httptest.NewRequest(http.MethodPost, "/api/decisions", strings.NewReader(`{"model":"llama3.2","prompt":"The app crashes every time I export a PDF.","ask":"Which team should handle this?","choices":{"billing":"Payments, invoices, and refunds","technical":"Software bugs, crashes, and errors","general":"Account questions or feedback"}}`))
+	res := httptest.NewRecorder()
+
+	service.Handler().ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("unexpected status: %d body=%s", res.Code, res.Body.String())
+	}
+	if got := strings.TrimSpace(res.Body.String()); got != `{"choice":"technical","certainty":91,"model":"llama3.2","provider":"ollama"}` {
+		t.Fatalf("unexpected body: %s", res.Body.String())
+	}
+}
+
+func TestDecisionsEndpointMissingAskReturnsBadRequest(t *testing.T) {
+	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("ollama should not be called for invalid requests")
+	}))
+	defer ollama.Close()
+
+	service := NewService(ollama.URL, "127.0.0.1:0")
+	req := httptest.NewRequest(http.MethodPost, "/api/decisions", strings.NewReader(`{"model":"llama3.2","prompt":"The app crashes every time I export a PDF."}`))
+	res := httptest.NewRecorder()
+
+	service.Handler().ServeHTTP(res, req)
+
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("unexpected status: %d body=%s", res.Code, res.Body.String())
+	}
+}

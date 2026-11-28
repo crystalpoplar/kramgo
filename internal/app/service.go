@@ -44,8 +44,16 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/generate", s.handleGenerate)
 	mux.HandleFunc("/api/chat", s.handleChat)
+	mux.HandleFunc("/api/decisions", s.handleDecisions)
 	mux.HandleFunc("/", s.handleRoot)
 	return mux
+}
+
+type decisionRequest struct {
+	Model   string            `json:"model"`
+	Prompt  string            `json:"prompt"`
+	Ask     string            `json:"ask"`
+	Choices map[string]string `json:"choices,omitempty"`
 }
 
 func (s *Service) ListenAndServe() error {
@@ -82,7 +90,7 @@ func (s *Service) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if err := s.proxyOllamaRequest(w, r, "/api/generate"); err != nil {
+	if err := s.proxyOllamaRequest(w, r, "/api/generate", true); err != nil {
 		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/api/generate", r.RemoteAddr, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
@@ -93,13 +101,52 @@ func (s *Service) handleChat(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if err := s.proxyOllamaRequest(w, r, "/api/chat"); err != nil {
+	if err := s.proxyOllamaRequest(w, r, "/api/chat", true); err != nil {
 		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/api/chat", r.RemoteAddr, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
 }
 
-func (s *Service) proxyOllamaRequest(w http.ResponseWriter, r *http.Request, path string) error {
+func (s *Service) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("read request body: %v", err), http.StatusBadRequest)
+		return
+	}
+	defer r.Body.Close()
+
+	var req decisionRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	if strings.TrimSpace(req.Model) == "" {
+		http.Error(w, "model is required", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		http.Error(w, "prompt is required", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Ask) == "" {
+		http.Error(w, "ask is required", http.StatusBadRequest)
+		return
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err := s.proxyOllamaRequest(w, r, "/api/decisions", false); err != nil {
+		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/api/decisions", r.RemoteAddr, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	}
+}
+
+func (s *Service) proxyOllamaRequest(w http.ResponseWriter, r *http.Request, path string, normalizeBody bool) error {
 	started := time.Now()
 	requestID := fmt.Sprintf("%d", started.UnixNano())
 	log.Printf("proxy start id=%s endpoint=%s remote=%s", requestID, path, r.RemoteAddr)
@@ -110,9 +157,12 @@ func (s *Service) proxyOllamaRequest(w http.ResponseWriter, r *http.Request, pat
 	}
 	defer r.Body.Close()
 
-	body, streamRequested, err := normalizeOllamaRequestBody(body)
-	if err != nil {
-		return fmt.Errorf("normalize request body: %w", err)
+	streamRequested := false
+	if normalizeBody {
+		body, streamRequested, err = normalizeOllamaRequestBody(body)
+		if err != nil {
+			return fmt.Errorf("normalize request body: %w", err)
+		}
 	}
 	log.Printf("proxy body id=%s endpoint=%s bytes=%d", requestID, path, len(body))
 
@@ -121,6 +171,7 @@ func (s *Service) proxyOllamaRequest(w http.ResponseWriter, r *http.Request, pat
 	if err != nil {
 		return fmt.Errorf("build ollama request: %w", err)
 	}
+
 	req.Header = r.Header.Clone()
 	req.Header.Set("Content-Type", "application/json")
 
