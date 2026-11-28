@@ -113,12 +113,12 @@ func (s *Service) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer r.Body.Close()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("read request body: %v", err), http.StatusBadRequest)
 		return
 	}
-	defer r.Body.Close()
 
 	var req decisionRequest
 	if err := json.Unmarshal(body, &req); err != nil {
