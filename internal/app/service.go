@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -54,6 +55,23 @@ type decisionRequest struct {
 	Prompt  string            `json:"prompt"`
 	Ask     string            `json:"ask"`
 	Choices map[string]string `json:"choices,omitempty"`
+}
+
+type systemOneRequest struct {
+	Model     string                       `json:"model"`
+	State     string                       `json:"state"`
+	Questions map[string]systemOneQuestion `json:"questions"`
+}
+
+type systemOneQuestion struct {
+	Type         string            `json:"type"`
+	Instructions string            `json:"instructions"`
+	Criteria     map[string]string `json:"criteria,omitempty"`
+}
+
+type systemOneResponse struct {
+	Model   string                     `json:"model"`
+	Answers map[string]json.RawMessage `json:"answers"`
 }
 
 func (s *Service) ListenAndServe() error {
@@ -139,11 +157,50 @@ func (s *Service) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	if err := s.proxyOllamaRequest(w, r, "/api/decisions", false); err != nil {
-		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/api/decisions", r.RemoteAddr, err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+	question := systemOneQuestion{
+		Instructions: req.Ask,
 	}
+	if len(req.Choices) > 0 {
+		question.Type = "choice"
+		question.Criteria = req.Choices
+	} else {
+		question.Type = "noul"
+	}
+
+	upstreamReq := systemOneRequest{
+		Model: req.Model,
+		State: req.Prompt,
+		Questions: map[string]systemOneQuestion{
+			"decision": question,
+		},
+	}
+
+	statusCode, contentType, upstreamBody, err := s.postJSONToOllama("/v1/systemone", upstreamReq)
+	if err != nil {
+		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/v1/systemone", r.RemoteAddr, err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	if statusCode != http.StatusOK {
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(statusCode)
+		_, _ = w.Write(upstreamBody)
+		return
+	}
+
+	normalized, err := normalizeSystemOneDecisionResponse(upstreamBody, len(req.Choices) > 0)
+	if err != nil {
+		log.Printf("proxy error endpoint=%s remote=%s err=%v", "/v1/systemone", r.RemoteAddr, err)
+		http.Error(w, fmt.Sprintf("invalid systemone response: %v", err), http.StatusBadGateway)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(normalized)
 }
 
 func (s *Service) proxyOllamaRequest(w http.ResponseWriter, r *http.Request, path string, normalizeBody bool) error {
@@ -290,4 +347,132 @@ func (s *Service) proxyJSONRequest(w http.ResponseWriter, r *http.Request, path 
 		return fmt.Errorf("write response: %w", err)
 	}
 	return nil
+}
+
+func (s *Service) postJSONToOllama(path string, payload any) (int, string, []byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("marshal payload: %w", err)
+	}
+
+	url := strings.TrimRight(s.OllamaBaseURL, "/") + path
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("build ollama request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("call ollama: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("read ollama response: %w", err)
+	}
+
+	return resp.StatusCode, resp.Header.Get("Content-Type"), respBody, nil
+}
+
+func normalizeSystemOneDecisionResponse(body []byte, multipleChoice bool) ([]byte, error) {
+	var upstream systemOneResponse
+	if err := json.Unmarshal(body, &upstream); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	rawAnswer, ok := upstream.Answers["decision"]
+	if !ok {
+		return nil, fmt.Errorf("missing answers.decision")
+	}
+
+	var answer map[string]any
+	if err := json.Unmarshal(rawAnswer, &answer); err != nil {
+		return nil, fmt.Errorf("decode decision answer: %w", err)
+	}
+
+	if multipleChoice {
+		choice, ok := answer["choice"].(string)
+		if !ok || strings.TrimSpace(choice) == "" {
+			return nil, fmt.Errorf("missing choice")
+		}
+
+		certainty := certaintyFromAnswer(answer, choice)
+		return json.Marshal(map[string]any{
+			"choice":    choice,
+			"certainty": certainty,
+			"model":     upstream.Model,
+			"provider":  "ollama",
+		})
+	}
+
+	boolean, ok := readAnswerBoolean(answer)
+	if !ok {
+		return nil, fmt.Errorf("missing boolean answer")
+	}
+
+	selected := "false"
+	if boolean {
+		selected = "true"
+	}
+	certainty := certaintyFromAnswer(answer, selected)
+	return json.Marshal(map[string]any{
+		"boolean":   boolean,
+		"certainty": certainty,
+		"model":     upstream.Model,
+		"provider":  "ollama",
+	})
+}
+
+func readAnswerBoolean(answer map[string]any) (bool, bool) {
+	if probability, ok := answer["noul"].(float64); ok {
+		return probability >= 0.5, true
+	}
+
+	candidates := []string{"boolean", "bool", "value"}
+	for _, key := range candidates {
+		val, exists := answer[key]
+		if !exists {
+			continue
+		}
+		boolVal, ok := val.(bool)
+		if ok {
+			return boolVal, true
+		}
+	}
+	return false, false
+}
+
+func certaintyFromAnswer(answer map[string]any, selectedKey string) int {
+	if noul, ok := answer["noul"].(float64); ok {
+		selectedProbability := noul
+		if selectedKey == "false" {
+			selectedProbability = 1 - noul
+		}
+		return clampCertainty(int(math.Round(selectedProbability * 100)))
+	}
+
+	probabilities, ok := answer["probabilities"].(map[string]any)
+	if ok {
+		if selected, ok := probabilities[selectedKey].(float64); ok {
+			return clampCertainty(int(math.Round(selected * 100)))
+		}
+	}
+
+	if confidence, ok := answer["confidence"].(float64); ok {
+		return clampCertainty(int(math.Round(confidence * 100)))
+	}
+
+	return 0
+}
+
+func clampCertainty(certainty int) int {
+	if certainty < 0 {
+		return 0
+	}
+	if certainty > 100 {
+		return 100
+	}
+	return certainty
 }

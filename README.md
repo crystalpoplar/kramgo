@@ -11,7 +11,7 @@ sudo /home/dtk1376/install-kramgo-ollama.sh
 ## Decisions endpoint
 
 When running with `-serve`, the service exposes `POST /api/decisions` for intent classification.
-This endpoint validates required fields (`model`, `prompt`, `ask`) and then forwards the request body to Ollama's native `/api/decisions` endpoint.
+This endpoint validates required fields (`model`, `prompt`, `ask`), translates the request into an Ollama System One request, and forwards it to Ollama's `/v1/systemone` endpoint.
 
 ### Yes/no request
 
